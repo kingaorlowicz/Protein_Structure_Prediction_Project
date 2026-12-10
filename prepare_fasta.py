@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
-#train_mixed.txt, eval_mixed.txt, test_mixed.txt
+#train_ids_mixed.txt, eval_ids_mixed.txt, test_ids_mixed.txt
 INPUT_DIR = Path(".")
 CACHE_DIR = Path("sequence_check/cache")
 OUTPUT_DIR = Path("fasta")
@@ -60,7 +60,7 @@ def main():
     prepared = {}
 
     for split in ("train", "eval", "test"):
-        input_file = INPUT_DIR / f"{split}_mixed.txt"
+        input_file = INPUT_DIR / f"{split}_ids_mixed.txt"
         ids = input_file.read_text(encoding="utf-8-sig").split()
 
         if not ids:

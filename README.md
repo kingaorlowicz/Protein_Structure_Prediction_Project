@@ -1,134 +1,183 @@
-# PSP – Protein Structure Prediction
+# Protein Structure Prediction
 
-**Cel projektu:** framework end-to-end, który przewiduje strukturę 3D białka (plik PDB/mmCIF) na podstawie sekwencji aminokwasów.
+Projekt na przedmiot **Machine Learning in Bioinformatics**. Repozytorium zawiera przygotowany podział białek na zbiory danych, sekwencje FASTA i szablon predyktora struktury.
 
-**Meeting 2:** przygotowanie zbioru treningowego, walidacyjnego i testowego, **bez powtórzonych plików i bez wycieku danych** między splitami.
+**Obecny model jest modelem dummy:** generuje losowe współrzędne, nie jest trenowany i nie przewiduje biologicznie poprawnych struktur. Sprawdzamy przepływ danych od sekwencji do pliku PDB.
 
-**Założenie:** jeden wspólny zbiór. **Train i eval mieszają struktury eksperymentalne (PDB) i modele AlphaFold (AFDB), a test zawiera tylko PDB.** Model ocenia się więc wyłącznie na prawdziwych, eksperymentalnych strukturach.
+## Szybki start — uruchomienie predyktora
 
-## Struktura projektu
+Jeśli folder `fasta/` zawiera gotowe sekwencje, nie trzeba ponownie tworzyć splitów ani pobierać struktur.
 
-```
-2wersja/
-├── README.md
-├── requirements.txt
-├── .gitignore
-├── .vscode/                      # zadania (Ctrl+Shift+B) i konfiguracje uruchamiania (F5)
-├── docs/                         # temat, instrukcja podziału, opis projektów (PDF)
-├── scripts/
-│   ├── common.py                 # wczytywanie klastrów (md5/metadane), parsowanie ID PDB/AFDB
-│   ├── prepare_splits.py         # klastry 50% -> train/eval/test
-│   ├── check_leakage.py          # audyt: skład, duplikaty w splitach, wycieki między nimi
-│   ├── download_structures.py    # pobieranie .cif (Python, działa na Windows)
-│   ├── download_structures.sh    # to samo w bash + wget (Linux/WSL)
-│   ├── extract_chain.py          # ID z PDB: wycięcie jednego łańcucha encji
-│   ├── make_fasta.py             # FASTA (wejście modelu) z pełną sekwencją encji
-│   └── run_pipeline.py           # uruchamia powyższe kroki po kolei
-├── data/
-│   ├── raw/                      # clusters-by-entity-50.txt (dostarczony plik) + metadane pobrania
-│   ├── structures/<split>/pdb/   # pobrane wpisy PDB (.cif)
-│   ├── structures/<split>/af/    # pobrane modele AlphaFold (.cif)
-│   ├── chains/<split>/           # pojedyncze łańcuchy wycięte z wpisów PDB
-│   └── fasta/<split>.fasta       # sekwencje wejściowe
-├── splits/
-│   ├── train.txt / eval.txt / test.txt   # ID białek, jedno na linię
-│   ├── metadata.json             # seed, źródła, skład, md5 pliku, klastry per split
-│   └── leakage_report.txt        # wynik audytu
-├── src/psp/                      # kod modelu (kolejne etapy)
-├── notebooks/                    # eksploracja / wykresy
-├── models/                       # checkpointy (poza gitem)
-└── results/                      # predykcje .pdb, metryki (poza gitem)
-```
+### 1. Przygotuj środowisko
 
-## Uruchomienie
+W Anaconda Prompt / Miniconda Prompt:
 
 ```bash
-pip install -r requirements.txt
-python scripts/run_pipeline.py                        # wszystko po kolei
-python scripts/run_pipeline.py --steps split check    # tylko podział + audyt
+conda create -n psp -c conda-forge python=3.11 scikit-bio pip -y
+conda activate psp
+python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 ```
 
-W VS Code: **Ctrl+Shift+B** uruchamia podział z audytem, **Terminal → Run Task…** pokazuje pozostałe kroki. Wszystkie polecenia uruchamiamy z katalogu `2wersja/`.
+CPU wystarczy do uruchomienia dummy predictora. Przy kolejnych uruchomieniach wystarczy `conda activate psp`.
 
-## 1. Podział train/eval/test (`prepare_splits.py`)
+### 2. Wybierz dane w kodzie
 
-**Wejście:** tylko dostarczony plik `data/raw/clusters-by-entity-50.txt`, czyli klastry RCSB przy 50% identyczności sekwencji, jeden klaster na linię (md5 `e61dccb7a61e0f43d62590b79702c978`, wersja z 24.10.2026).
+W uproszczonej wersji `dummy_predictor.py` ustawienia znajdują się na początku pliku:
 
-Procedura:
-1. Wczytanie klastrów i odrzucenie członków `MA_` (ModelArchive).
-2. Przetasowanie klastrów (`seed = 42`).
-3. Wypełnianie splitów **całymi klastrami** w kolejności test → eval → train:
-   - **test:** tylko członkowie z PDB (`--test-source pdb`);
-   - **eval, train:** członkowie z PDB i AFDB razem (`--train-source all`; `--eval-source` domyślnie taki sam).
+```python
+FASTA_FILE = Path("fasta/test.fasta")
+OUTPUT_DIR = Path("dummy_test_proba")
+BATCH_SIZE = 16
+MAX_LENGTH = 1024
+LIMIT = 5               # None = wszystkie białka z wybranego FASTA
+SEED = 42
+```
 
-   Klaster trafia do pierwszego splitu, który jeszcze potrzebuje klastrów i w którym klaster ma ≥ 10 użytecznych członków. Z niego losujemy 10.
-4. Użyteczny członek to taki, którego **plik źródłowy nie jest użyty nigdzie indziej w zbiorze**. Dla PDB plikiem jest wpis (`1ABC` dla `1ABC_1`/`1ABC_2`), a dla AFDB accession UniProt (fragmenty `F1`/`F2` tego samego białka się nakładają).
-5. 400 / 50 / 50 klastrów, czyli **4000 / 500 / 500 białek**.
-6. Zapis `splits/train.txt`, `eval.txt`, `test.txt` i `metadata.json`.
+### 3. Uruchom program
 
-Gwarancje:
-- ten sam plik `.cif` nie występuje dwa razy w splicie ani w dwóch splitach;
-- żaden klaster 50% nie jest w dwóch splitach, więc między splitami nie ma pary białek o ≥ 50% identyczności. Dotyczy to także pary model AlphaFold w train i struktura PDB tego samego białka w teście.
-
-### Dlaczego pilnujemy plików
-
-Pierwsza wersja (`../1wersja`), która losowała po prostu 10 członków z klastra, miała w PDB **47 tych samych plików `.cif` jednocześnie w train i test** oraz 28 w train i eval. Encje `1ABC_1` i `1ABC_2` pochodzą z jednego pliku, a mogą należeć do różnych klastrów, np. łańcuch ciężki i lekki przeciwciała. Model widziałby wtedy w treningu fragment struktury testowej, co zawyża wynik i sprzyja przeuczeniu.
-
-### Wynik (2026-10-30, seed 42)
-
-| split | białka | klastry | PDB | AFDB |
-|-------|-------:|--------:|----:|-----:|
-| train | 4000   | 400     | 1394 | 2606 |
-| eval  | 500    | 50      | 53   | 447  |
-| test  | 500    | 50      | 500  | 0    |
-
-Audyt (`splits/leakage_report.txt`): między każdą parą splitów wspólnych ID = 0, wspólnych plików = 0, wspólnych klastrów 50% = 0. Wewnątrz splitów powtórzonych plików = 0.
-
-### Na co uważać
-
-- **Eval ma inny rozkład niż test** (89% AFDB, a test to 100% PDB). Jeśli eval ma służyć do wyboru modelu pod test, lepiej użyć `python scripts/prepare_splits.py --eval-source pdb`, co daje eval 500 PDB i train 1099 PDB + 2901 AFDB.
-- **Test wybierany jest z klastrów, które mają ≥ 10 różnych wpisów PDB**, czyli z dobrze zbadanych rodzin białek.
-- **Identyczne sekwencje wewnątrz splitu.** Sam plik 50% nie zawiera sekwencji, więc nie odróżni różnych wpisów PDB tego samego białka ani modelu AF i struktury PDB tego samego białka. Kontrolny pomiar z klastrami RCSB 100% (poza pipeline’em) pokazał takie powtórzenia: train 1124 / 4000, eval 107 / 500, test 339 / 500. Między splitami jest ich 0, więc nie ma wycieku, ale część białek ma większą wagę w treningu. Sprawdzenie na prawdziwych sekwencjach: krok 4.
-- Modele typu AlphaFold/ESMFold widziały w treningu większość PDB. Jeśli użyjecie ich jako baseline’u albo do fine-tuningu, wynik na teście będzie optymistyczny.
-
-## 2. Pobranie struktur
+Z głównego folderu repozytorium:
 
 ```bash
-python scripts/download_structures.py train      # oraz eval, test
+python dummy_predictor.py
 ```
 
-Przekształcanie ID (wzory z `download_structures.sh` w instrukcji, `docs/split_instructions.txt`):
-- PDB: `1ABC_2` → `https://files.rcsb.org/download/1ABC.cif` → `data/structures/<split>/pdb/`
-- AFDB: `AF_AFP12345F1_1` → `https://alphafold.ebi.ac.uk/files/AF-P12345-F1-model_v6.cif` → `data/structures/<split>/af/`
+W folderze `dummy_test_proba/` powstanie po jednym pliku `.pdb` na białko. Folder wynikowy musi być nowy; przy kolejnej próbie zmień `OUTPUT_DIR`.
 
-Pliki już pobrane są pomijane. Nieudane pobrania zapisują się do `data/structures/<split>/failed.tsv`.
+Aby przetworzyć inny split, zmień `FASTA_FILE` i folder wynikowy. Nie trzeba uruchamiać wszystkich splitów do sprawdzenia szablonu — nie odbywa się tu trening.
 
-## 3. Wycięcie łańcucha z wpisów PDB
+## Co znajduje się w repozytorium?
+
+| Plik / folder | Rola |
+| --- | --- |
+| `fasta/` | Sekwencje w plikach `train.fasta`, `eval.fasta`, `test.fasta`. |
+| `clusters-by-entity-50.txt` | Klastry RCSB używane do oddzielania splitów. Jeden wiersz odpowiada jednemu klastrowi. |
+| `clusters-by-entity-100.txt` | Dodatkowe grupowanie używane do ograniczania redundancji podczas wyboru rekordów. |
+| `prepare_splits.py` | Tworzenie splitów, opcjonalne pobieranie struktur i wycinanie łańcuchów PDB. |
+| `train_ids_mixed.txt` | Lista 4000 ID w zbiorze treningowym. |
+| `eval_ids_mixed.txt` | Lista 500 ID w zbiorze walidacyjnym. |
+| `test_ids_mixed.txt` | Lista 500 ID w zbiorze testowym. |
+| `split_metadata_mixed.json` | Parametry podziału, informacje o plikach klastrów i składzie zbiorów. |
+| `prepare_fasta.py` | Tworzy pliki FASTA na podstawie istniejących list ID. |
+| `dummy_predictor.py` | Wczytuje FASTA, koduje sekwencje i zapisuje losowe współrzędne Cα do PDB. |
+| `prepare_splits.log` | Zapis komunikatów z wcześniejszego uruchomienia; nie jest wejściem predyktora. |
+| `.gitignore` | Reguły wykluczania lokalnych plików, m.in. struktur i łańcuchów. |
+
+Duże foldery `structures/` i `chains/` zostały usunięte z repozytorium. Można je odtworzyć lokalnie; nie są potrzebne do uruchomienia dummy predictora.
+
+## Jak przygotowaliśmy dane?
+
+### 1. Podział na train / eval / test
+
+Korzystamy z klastrów sekwencji RCSB. Z wybranych klastrów 50% wybieramy po 10 rekordów, a każdy wykorzystany klaster przypisujemy tylko do jednego splitu. Zapobiega to rozdzieleniu członków tego samego klastra między trening i test.
+
+| Split | Liczba białek | Źródła |
+| --- | ---: | --- |
+| Train | 4000 | PDB + AFDB |
+| Eval | 500 | PDB + AFDB |
+| Test | 500 | Tylko PDB |
+
+Rekordy MA są wykluczane. Klastry 100% dodatkowo ograniczają wybór podobnych lub powtarzających się rekordów. Ten filtr nie jest gwarancją pełnej unikalności sekwencji. W wykonanej kontroli 5000 rekordów zawierało 4984 unikalne sekwencje i 7 grup duplikatów, ale nie stwierdzono identycznych sekwencji współdzielonych między splitami.
+
+Podział według klastrów 50% nie oznacza, że wszystkie pary białek z różnych splitów mają podobieństwo poniżej 50% ani że nie są ewolucyjnie powiązane.
+
+**Do pracy używamy zapisanych list ID.** Odtworzenie tego samego podziału wymaga tego samego kodu, ustawień i plików klastrów — sam seed nie wystarczy, jeśli zmienią się dane wejściowe.
+
+### 2. Pobieranie struktur i wycinanie łańcuchów
+
+ID pozwala zbudować adres gotowej struktury na serwerze. Dla PDB pobierany jest cały wpis `.cif`, a następnie wybierany łańcuch odpowiadający wskazanej encji. Dla AFDB pobierany jest model wskazany przez przekształcone ID.
+
+Przykład: `4HHB_1` oznacza wpis `4HHB` i encję `1`. Cały wpis pobieramy do `structures/<split>/pdb/`, a wybrany łańcuch zapisujemy do `chains/<split>/`. Modele AF trafiają do `structures/<split>/af/` i są pomijane przez funkcję wycinania łańcuchów PDB.
+
+Opcjonalna instalacja do ekstrakcji:
 
 ```bash
-python scripts/extract_chain.py - data/structures/train/pdb data/chains/train --ids-file splits/train.txt --workers 8
+python -m pip install biopython
 ```
 
-Analogicznie dla `eval` i `test`. ID z AFDB są pomijane, bo model AlphaFold to już jeden łańcuch.
-
-Poprawki względem fragmentu z instrukcji:
-- Mapowanie encja → łańcuch idzie przez `_atom_site.label_entity_id` → `_atom_site.auth_asym_id`, bo Biopython używa **auth** chain ID, a `_struct_asym.id` to **label** ID.
-- Zapisywany jest **jeden łańcuch** encji (homo-oligomer dałby kilka identycznych kopii) i tylko pierwszy model (NMR). Opcja `--all-chains` zachowuje wszystkie kopie.
-- Lista ID jest wczytywana z pliku (`--ids-file`, działa w PowerShellu) albo ze stdin i przetwarzana równolegle.
-
-## 4. Sekwencje FASTA i końcowa kontrola
+Dostępne wywołania:
 
 ```bash
-python scripts/make_fasta.py train               # -> data/fasta/train.fasta (oraz eval, test)
-python scripts/check_leakage.py --fasta-dir data/fasta
+python prepare_splits.py
+python prepare_splits.py --download
+python prepare_splits.py --chains
+python prepare_splits.py --download --chains
 ```
 
-Sekwencja to pełna kanoniczna sekwencja encji (`_entity_poly.pdbx_seq_one_letter_code_can`), a nie tylko reszty widoczne w krysztale. Nagłówek ma postać `>ID source=pdb|af len=N`. Audyt z `--fasta-dir` porównuje rzeczywiste sekwencje, w splitach i między nimi.
+To **alternatywne warianty**, nie lista komend do wykonania po kolei:
 
-## Reprodukowalność
+- bez flag: utworzenie i zapis splitów;
+- `--download`: dodatkowo pobranie struktur;
+- `--chains`: dodatkowo wycięcie łańcuchów z istniejących struktur;
+- obie flagi: pobranie struktur i wycięcie łańcuchów.
 
-- Stały seed (`--seed`, domyślnie 42). Ten sam seed i ten sam plik klastrów dają identyczny podział.
-- Dla pliku klastrów zapisane są md5, rozmiar, URL, data dostępu, `Last-Modified` i ETag (`data/raw/clusters-by-entity-50.download.json` oraz `metadata.json`).
-- Wersja modeli AFDB ustalona na `v6`.
-- `metadata.json` zawiera parametry, skład i pełną listę wylosowanych członków każdego klastra w każdym splicie.
-- Plik klastrów RCSB aktualizuje się co tydzień, więc do odtworzenia podziału potrzebny jest dokładnie dostarczony plik (sprawdźcie md5).
+**Uwaga:** w omawianej wersji każdy z tych wariantów najpierw uruchamia `make_splits()` i nadpisuje listy ID. Nie uruchamiaj go tylko po to, żeby skorzystać z gotowych FASTA. Jeśli listy zostały zmienione, ekstrakcję trzeba uruchomić z istniejących list zamiast ponownie generować podział. Zachowaj oba oryginalne pliki klastrów — kod może ponownie je pobrać, jeśli jednego brakuje.
+
+### 3. Przygotowanie FASTA
+
+`prepare_fasta.py` wczytuje listy `*_ids_mixed.txt`, odczytuje sekwencje z cache lub pobiera brakujące z metadanych encji RCSB. Zapisuje je do osobnych plików zgodnie z istniejącym podziałem. Nie losuje nowych splitów i nie porównuje sekwencji pod kątem duplikatów.
+
+Ustawienia uproszczonej wersji:
+
+```python
+INPUT_DIR = Path(".")
+CACHE_DIR = Path("sequence_check/cache")
+OUTPUT_DIR = Path("fasta")
+WORKERS = 4
+```
+
+Uruchomienie, jeśli trzeba odtworzyć FASTA:
+
+```bash
+python prepare_fasta.py
+```
+
+Przy kompletnych danych wynik to 4000, 500 i 500 rekordów. Wcześniejszy cache przyspiesza działanie, ale nie jest wymagany. Zapis FASTA rozpoczyna się po odczytaniu wszystkich potrzebnych sekwencji; ponowne uruchomienie nadpisuje pliki wynikowe.
+
+## Jak działa dummy predictor?
+
+1. `read_fasta()` wczytuje ID i sekwencje przez `skbio.io.read()`; niestandardowe symbole są mapowane na `X`.
+2. `encode_batch()` zamienia symbole na indeksy, dopełnia krótkie sekwencje przez `PAD` i obcina długie do `MAX_LENGTH`.
+3. Powstają wektory one-hot oraz maska wskazująca prawdziwe reszty.
+4. Model PyTorch losuje współrzędne `(x, y, z)` i usuwa pozycje paddingu z wyniku.
+5. `write_pdb()` zapisuje dokładnie jeden rekord `ATOM` Cα na każdą przetworzoną resztę aminokwasową.
+
+| Element | Format |
+| --- | --- |
+| Wejście modelu | `(B, D, 22)` — liczba białek, maksymalna długość, rozmiar słownika |
+| Słownik | 20 standardowych aminokwasów + `X` + `PAD` |
+| Maska | `(B, D)`; `True` dla aminokwasów, `False` dla paddingu |
+| Wyjście dla jednego białka | `(L, 3)`, gdzie `L = min(długość sekwencji, D)` |
+| Wynik na dysku | Osobny plik PDB dla każdego białka |
+
+`X` jest rzeczywistą pozycją sekwencji i otrzymuje współrzędne. `PAD` jest sztucznym dopełnieniem i nie trafia do pliku PDB. Occupancy i B-factor są stałymi wartościami technicznymi (`1.00` i `0.00`), a nie oceną pewności modelu.
+
+## Dlaczego MAX_LENGTH = 1024?
+
+To aktualne ustawienie demonstracyjne, nie parametr wybrany na podstawie jakości predykcji. Analiza naszych 5000 sekwencji dała następujące wyniki:
+
+| Limit | Obcięte białka | % białek | % utraconych aminokwasów w całym zbiorze |
+| ---: | ---: | ---: | ---: |
+| 512 | 1022 | 20,44% | 16,29% |
+| 768 | 409 | 8,18% | 7,45% |
+| 1024 | 185 | 3,70% | 3,73% |
+| 1536 | 41 | 0,82% | 1,14% |
+| 2048 | 24 | 0,48% | 0,27% |
+| 2560 | 0 | 0,00% | 0,00% |
+
+Najdłuższa sekwencja ma 2503 aminokwasy. Dla limitu 1024 obcięcie obejmuje 119 białek train, 35 eval i 31 test. W teście tracimy przy tym 10,81% aminokwasów, więc wynik łączny nie oddaje w pełni wpływu na każdy split.
+
+## Podgląd wyników i dalsza praca
+
+PDB można otworzyć tekstowo lub w PyMOL. Chaotyczny kształt jest oczekiwany: model nie zachowuje geometrii białka i losuje pozycje niezależnie.
+
+Do dummy predictora wystarczy FASTA. Prawdziwe struktury `.cif` będą potrzebne jako cele treningowe przy tworzeniu właściwego modelu. Trzeba będzie dopasować reszty z sekwencji do współrzędnych Cα oraz zamaskować brakujące współrzędne. Ta maska dostępności struktury jest czymś innym niż maska paddingu.
+
+## Najczęstsze problemy
+
+- **Nie znaleziono FASTA:** uruchom skrypt z głównego folderu repozytorium i sprawdź `FASTA_FILE`.
+- **Folder wynikowy już istnieje:** ustaw nową nazwę `OUTPUT_DIR`.
+- **Brak biblioteki:** sprawdź, czy aktywne jest środowisko `psp`. Instaluj pakiety przez `python -m pip`.
+- **Problemy z instalacją na Pythonie 3.8:** użyj osobnego środowiska Python 3.11 opisanego wyżej.
+- **Brak structures/ lub chains/ po sklonowaniu:** foldery nie są przechowywane w repozytorium; dummy predictor ich nie potrzebuje.
+
+Opis wywołań `dummy_predictor.py` i `prepare_fasta.py` dotyczy uproszczonych wersji z ustawieniami na początku pliku.

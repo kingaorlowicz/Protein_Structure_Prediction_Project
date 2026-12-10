@@ -11,15 +11,15 @@ Kroki:
        (klastry 100%, np. model AF i struktura PDB tego samego białka) nie
        występuje w zbiorze dwa razy
   4. całe klastry do splitów: 4000 / 500 / 500 białek
-  5. zapis ID: train_<src>.txt, eval_<src>.txt, test_<src>.txt
-     + metadata_<src>.json (seed, wersja AFDB, md5 i data dostępu pliku klastrów)
+  5. zapis ID: train_ids_<src>.txt, eval_ids_<src>.txt, test_ids_<src>.txt
+     + split_metadata_<src>.json (seed, wersja AFDB, md5 i data dostępu pliku klastrów)
   6. pobranie plików .cif (structures/<split>/<pdb|af>/)
   7. wycięcie łańcucha dla ID z PDB (chains/<split>/)
 
 Uruchomienie (z folderu, w którym jest ten plik):
-  python prosty_split_psp.py               # tylko podział
-  python prosty_split_psp.py --download    # + pobranie struktur
-  python prosty_split_psp.py --download --chains
+  python prepare_splits.py               # tylko podział
+  python prepare_splits.py --download    # + pobranie struktur
+  python prepare_splits.py --download --chains
 Wymaga: biopython (tylko do --chains)
 """
 
@@ -177,9 +177,9 @@ def make_splits():
             break
 
     for s, ids in splits.items():
-        Path(f"{s}_{SOURCE}.txt").write_text("\n".join(ids) + "\n")
+        Path(f"{s}_ids_{SOURCE}.txt").write_text("\n".join(ids) + "\n")
         n_af = sum(src(i) == "af" for i in ids)
-        print(f"{s}_{SOURCE}.txt: {len(ids)} białek (PDB={len(ids) - n_af}, AF={n_af})")
+        print(f"{s}_ids_{SOURCE}.txt: {len(ids)} białek (PDB={len(ids) - n_af}, AF={n_af})")
 
     meta = {
         "run_date_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -194,8 +194,8 @@ def make_splits():
         "composition": {s: {"pdb": sum(src(i) == "pdb" for i in ids), "af": sum(src(i) == "af" for i in ids)}
                         for s, ids in splits.items()},
     }
-    Path(f"metadata_{SOURCE}.json").write_text(json.dumps(meta, indent=2))
-    print(f"metadata_{SOURCE}.json: seed, wersje i data dostępu do danych")
+    Path(f"split_metadata_{SOURCE}.json").write_text(json.dumps(meta, indent=2))
+    print(f"split_metadata_{SOURCE}.json: seed, wersje i data dostępu do danych")
     return splits
 
 
