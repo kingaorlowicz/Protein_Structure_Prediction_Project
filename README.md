@@ -59,6 +59,11 @@ Aby przetworzyć inny split, zmień `FASTA_FILE` i folder wynikowy. Nie trzeba u
 | `split_metadata_mixed.json` | Parametry podziału, informacje o plikach klastrów i składzie zbiorów. |
 | `prepare_fasta.py` | Tworzy pliki FASTA na podstawie istniejących list ID. |
 | `dummy_predictor.py` | Wczytuje FASTA, koduje sekwencje i zapisuje losowe współrzędne Cα do PDB. |
+| `prepare_references.py` | Przygotowuje ustandaryzowane struktury referencyjne Cα (PDB oraz AFDB) z kanoniczną numeracją reszt. |
+| `evaluate_predictions.py` | Porównuje predykcje z referencjami przez **TM-score** i **OpenStructure** (CA-only lDDT) i zapisuje wyniki do CSV. |
+| `setup_eval_tools_wsl.sh` | Skrypt instalujący narzędzia `TMscore` oraz `OpenStructure` na Linuxie lub w WSL (Ubuntu) na Windowsie. |
+| `results/` | Pliki wynikowe CSV z obliczonymi metrykami (`test_metrics.csv`, `eval_metrics.csv`). |
+| `PROGRESS_EVALUATION_EN.md` | Opis nowego etapu ewaluacji strukturalnej w prostym języku angielskim. |
 | `prepare_splits.log` | Zapis komunikatów z wcześniejszego uruchomienia; nie jest wejściem predyktora. |
 | `.gitignore` | Reguły wykluczania lokalnych plików, m.in. struktur i łańcuchów. |
 
@@ -166,6 +171,78 @@ To aktualne ustawienie demonstracyjne, nie parametr wybrany na podstawie jakośc
 
 Najdłuższa sekwencja ma 2503 aminokwasy. Dla limitu 1024 obcięcie obejmuje 119 białek train, 35 eval i 31 test. W teście tracimy przy tym 10,81% aminokwasów, więc wynik łączny nie oddaje w pełni wpływu na każdy split.
 
+## Ewaluacja predykcji — TM-score oraz OpenStructure
+
+Moduł ewaluacyjny porównuje przewidywane modele strukturalne (`.pdb` z `dummy_predictor.py` lub docelowego modelu) ze strukturami referencyjnymi **ground-truth** (zarówno eksperymentalnymi z **PDB**, jak i modelami z **AlphaFold DB**) i wylicza cztery metryki:
+
+- **`RMSD`**, **`TM_score`**, **`GDT_TS`** — obliczane przy użyciu oficjalnego programu **[TM-score](https://zhanggroup.org/TM-score/)** (Zhang Lab);
+- **`lDDT`** — obliczane przy użyciu pakietu **[OpenStructure](https://openstructure.org/)** w trybie **CA-only** (`ost.mol.alg.lddt.lDDTScorer(..., bb_only=True)`, czyli wyłącznie dla atomów Cα).
+
+Wyniki zapisywane są do pliku CSV w folderze `results/` o dokładnie wymaganym nagłówku:
+
+```text
+proteinID,RMSD,TM_score,GDT_TS,lDDT
+```
+
+### 1. Dlaczego na Windowsie korzystamy z WSL w tle i jak zainstalować narzędzia?
+
+Pakiet **OpenStructure** (`ost`) nie posiada natywnej wersji na system Windows (`win-64` / `pip`) — oficjalnie wspiera wyłącznie systemy Linux i macOS (przez kanał Bioconda), a na Windowsie uruchamia się go przez **WSL2 (Ubuntu)** lub Docker. Podobnie oficjalny **TM-score** udostępniany jest jako kod źródłowy C++ (`TMscore.cpp`) kompilowany przez `g++`.
+
+Nie trzeba jednak przenosić repozytorium na Linuxa ani pracować w terminalu Linuxa:
+- wszystkie pliki projektu pozostają normalnie w folderze na Windowsie,
+- skrypty uruchamiamy normalnie na Windowsie (`python evaluate_predictions.py`),
+- na Windowsie skrypt sam automatycznie wywołuje `TMscore` i `OpenStructure` w tle poprzez `wsl`, natomiast na Linuxie/macOS wywołuje je bezpośrednio.
+
+Jednorazowa instalacja obu narzędzi w WSL (wklej w Windows PowerShell w głównym katalogu repozytorium):
+
+```bash
+wsl bash setup_eval_tools_wsl.sh
+```
+
+*(Na natywnym Linuxie wystarczy uruchomić `bash setup_eval_tools_wsl.sh`.)*
+
+### 2. Przygotowanie plików wejściowych do porównania
+
+Do poprawnego porównania struktur potrzebne są:
+1. **Struktury referencyjne ground-truth (`data/references/<split>/<proteinID>.pdb`):**
+   Surowe pliki `.cif` z PDB często mają przesuniętą lub ujemną numerację autorską (`auth_seq_id`), kody insercji, cząsteczki wody/ligandy (`HETATM`), alternatywne konformacje atomów (`altloc`) oraz zmodyfikowane reszty (np. `MSE`, `SEP`, kody 5-znakowe). Skrypt `prepare_references.py` wyciąga właściwy łańcuch z Etapu 1 (dla PDB oraz AFDB), mapuje atomy Cα na kanoniczne pozycje sekwencji FASTA (`1..N` na podstawie `_atom_site.label_seq_id`) i zapisuje ustandaryzowane pliki referencyjne `.pdb`:
+   ```bash
+   python prepare_references.py --split test
+   python prepare_references.py --split eval
+   ```
+2. **Przewidywane modele strukturalne (`predictions/<split>/`):**
+   Generowane z plików `fasta/<split>.fasta` przez `dummy_predictor.py`:
+   ```bash
+   python dummy_predictor.py --fasta fasta/test.fasta --output-dir predictions/test --limit all --overwrite
+   python dummy_predictor.py --fasta fasta/eval.fasta --output-dir predictions/eval --limit all --overwrite
+   ```
+
+### 3. Uruchomienie ewaluacji i generowanie pliku CSV
+
+Jeśli brakuje wygenerowanych predykcji lub przygotowanych referencji, `evaluate_predictions.py` potrafi przygotować je automatycznie:
+
+```bash
+python evaluate_predictions.py --split test
+python evaluate_predictions.py --split eval
+```
+
+Opcjonalnie dla szybkiego testu na kilku białkach można podać `--limit 5` oraz własną ścieżkę wyjściową `--output-csv`:
+
+```bash
+python evaluate_predictions.py --split test --limit 5 --output-csv results/test_sample_metrics.csv
+```
+
+### 4. Wyniki bazowe dla `DummyPredictor` (SEED = 42)
+
+Średnie i mediany metryk uzyskane dla losowego modelu `DummyPredictor` na pełnych zbiorach `test` (500 struktur eksperymentalnych PDB) oraz `eval` (500 struktur: 35 PDB + 465 AFDB):
+
+| Zbiór | Liczba białek | RMSD [Å] (średnia / mediana) | TM_score (średnia / mediana) | GDT_TS (średnia / mediana) | lDDT CA-only (średnia / mediana) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `test` (`results/test_metrics.csv`) | 500 | 25,1687 / 24,3670 | 0,1078 / 0,1111 | 0,0482 / 0,0415 | 0,0861 / 0,0886 |
+| `eval` (`results/eval_metrics.csv`) | 500 | 31,0219 / 27,8130 | 0,1092 / 0,1139 | 0,0344 / 0,0302 | 0,0864 / 0,0884 |
+
+Wyniki są w pełni zgodne z teorią: dla niepowiązanych, losowych chmur punktów `TM-score` przyjmuje wartości poniżej progu losowości `0.17` (w obu zbiorach maksimum wyniosło ok. `0.15`), `RMSD` przekracza `20–30 Å`, a `GDT_TS` oraz `lDDT` pozostają poniżej `0.10`. Stanowi to punkt odniesienia (baseline) dla właściwych modeli trenowanych w kolejnych etapach projektu.
+
 ## Podgląd wyników i dalsza praca
 
 PDB można otworzyć tekstowo lub w PyMOL. Chaotyczny kształt jest oczekiwany: model nie zachowuje geometrii białka i losuje pozycje niezależnie.
@@ -178,6 +255,7 @@ Do dummy predictora wystarczy FASTA. Prawdziwe struktury `.cif` będą potrzebne
 - **Folder wynikowy już istnieje:** ustaw nową nazwę `OUTPUT_DIR`.
 - **Brak biblioteki:** sprawdź, czy aktywne jest środowisko `psp`. Instaluj pakiety przez `python -m pip`.
 - **Problemy z instalacją na Pythonie 3.8:** użyj osobnego środowiska Python 3.11 opisanego wyżej.
-- **Brak structures/ lub chains/ po sklonowaniu:** foldery nie są przechowywane w repozytorium; dummy predictor ich nie potrzebuje.
+- **Brak structures/ lub chains/ po sklonowaniu:** foldery (lub folder `data/`) nie są przechowywane w repozytorium; dummy predictor ich nie potrzebuje, ale są wymagane przez `prepare_references.py` i `evaluate_predictions.py` do porównania z prawdziwymi strukturami.
+- **Brak TMscore lub OpenStructure podczas ewaluacji na Windowsie:** upewnij się, że masz zainstalowane WSL (`Ubuntu`) i uruchom jednorazowo `wsl bash setup_eval_tools_wsl.sh`.
 
 Opis wywołań `dummy_predictor.py` i `prepare_fasta.py` dotyczy uproszczonych wersji z ustawieniami na początku pliku.
